@@ -1034,7 +1034,11 @@ async function cargarCombos() {
 function mapaCombos(lineas) {
   const m = {};
   (lineas || []).forEach(l => {
-    if (l && l.combo_id && Number(l.combo_unid) > 0) m[l.combo_id] = (m[l.combo_id] || 0) + (Number(l.combo_unid) || 0);
+    if (l && l.combo_id && Number(l.combo_unid) > 0) {
+      // Pack: todas sus líneas guardan la misma cantidad de packs (combo_sets) y se cuenta una sola vez
+      if (l.combo_sets !== undefined && l.combo_sets !== null) m[l.combo_id] = Math.max(m[l.combo_id] || 0, Number(l.combo_sets) || 0);
+      else m[l.combo_id] = (m[l.combo_id] || 0) + (Number(l.combo_unid) || 0);
+    }
   });
   return m;
 }
@@ -1083,7 +1087,14 @@ function comboEsPrecioEspecial(c) {
   return c.beneficio_tipo === 'precio' && c.precio_especial !== null && c.precio_especial !== undefined && c.precio_especial !== '';
 }
 
+function esComboPack(c) { return !!c && c.tipo_combo === 'pack'; }
+
 function comboBeneficioTxt(c) {
+  if (esComboPack(c)) {
+    if (comboEsPrecioEspecial(c)) return `en pack a $${comboMoney(c.precio_especial)} el conjunto`;
+    const dp = (c.descuento_pct === null || c.descuento_pct === undefined) ? 0 : Number(c.descuento_pct);
+    return `con ${dp}% de descuento`;
+  }
   if (comboEsPrecioEspecial(c)) return `a precio especial ($${comboMoney(c.precio_especial)} c/u)`;
   const d = (c.descuento_pct === null || c.descuento_pct === undefined) ? 100 : Number(c.descuento_pct);
   return d >= 100 ? 'sin cargo' : `con ${d}% de descuento`;
@@ -1109,7 +1120,7 @@ function esComboElegido(c) {
 // Cuántas unidades lleva el cliente de cada requisito (los productos en promo no cuentan para el requisito)
 function progresoCombo(c, lineas) {
   const reqs = comboRequisitos(c).filter(r => r && r.id !== null && r.id !== undefined && r.id !== '' && (parseInt(r.cantidad, 10) || 0) > 0);
-  const regalos = comboRegalos(c);
+  const regalos = esComboPack(c) ? [] : comboRegalos(c);
   const giftIds = new Set(regalos.map(r => String(r.id)));
   const giftQty = parseInt(c.regalo_cantidad, 10) || 1;
   // ¿el producto de regalo es también parte del requisito? (ej: "llevando 2 sérum, 1 sérum de regalo")
@@ -1132,6 +1143,44 @@ function progresoCombo(c, lineas) {
   return { reqs, regalos, giftIds, progreso, grupos };
 }
 
+// PACK: llevando TODOS los productos del pack se bonifica el conjunto con un % de descuento o con un
+// precio total por pack. Cada línea queda con precio promedio (igual que los otros combos).
+function aplicarPackLineas(c, d, lineas, origCombos) {
+  const { reqs, progreso, grupos } = d;
+  const veces = c.repetir ? grupos : (grupos >= 1 ? 1 : 0);
+  const restante = combosRestante(c, origCombos);
+  const sets = Math.min(veces, restante);
+  const detalle = [];
+  let ahorro = 0;
+  if (sets > 0) {
+    const partes = reqs.map(r => ({ q: parseInt(r.cantidad, 10), l: lineas.find(x => String(x.id) === String(r.id)) }));
+    if (partes.every(x => x.l && !x.l.combo_id && !x.l.precioManual)) {
+      const listaSet = partes.reduce((a, x) => a + x.q * (Number(x.l.precio) || 0), 0);
+      let f;
+      if (comboEsPrecioEspecial(c)) f = listaSet > 0 ? Math.min(1, Math.max(0, Number(c.precio_especial) || 0) / listaSet) : 1;
+      else f = 1 - Math.min(100, Math.max(0, Number(c.descuento_pct) || 0)) / 100;
+      partes.forEach(({ q, l }) => {
+        const cant = Number(l.cantidad) || 0;
+        const ap = Math.min(sets * q, cant);
+        if (ap <= 0 || cant <= 0) return;
+        const base = Number(l.precio) || 0;
+        const nuevo = Math.round(((base * (cant - ap)) + (base * f * ap)) / cant * 10000) / 10000;
+        l._pa_prev = (l.precio_anterior === undefined ? null : l.precio_anterior);
+        l.precio_base = base;
+        l._pc = nuevo;
+        l.precio = nuevo;
+        l.precio_anterior = base;
+        l.combo_id = c.id;
+        l.combo_unid = ap;
+        l.combo_sets = sets;
+        ahorro += (base - nuevo) * cant;
+        detalle.push({ id: l.id, nombre: l.nombre, unidades: ap });
+      });
+    }
+  }
+  return { combo: c, pack: true, progreso, regalos: [], detalle, ganados: veces, aplicados: sets, restante, todos: false, faltantes: [], falta: 0, ahorro };
+}
+
 // Aplica los combos ELEGIDOS a las líneas (idempotente). origCombos: unidades de combo que el pedido ya tenía reservadas (edición).
 // Devuelve { cambio, estado, disponibles }: estado = combos en uso; disponibles = todas las promos vigentes con su progreso.
 function aplicarCombos(lineas, origCombos) {
@@ -1147,7 +1196,7 @@ function aplicarCombos(lineas, origCombos) {
       l.precio = Number(l.precio_base);
       l.precio_anterior = (l._pa_prev === undefined ? null : l._pa_prev);
     }
-    delete l.combo_id; delete l.combo_unid; delete l.precio_base; delete l._pc; delete l._pa_prev;
+    delete l.combo_id; delete l.combo_unid; delete l.combo_sets; delete l.precio_base; delete l._pc; delete l._pa_prev;
   });
 
   // 2) Promos vigentes (con cupo) y su progreso. Se desmarcan las elegidas que ya no cumplen los requisitos.
@@ -1180,6 +1229,7 @@ function aplicarCombos(lineas, origCombos) {
   disponibles.filter(d => d.elegido).forEach(d => {
     const c = d.combo;
     const { reqs, regalos, giftIds, progreso, grupos } = d;
+    if (esComboPack(c)) { if (reqs.length) estado.push(aplicarPackLineas(c, d, lineas, origCombos)); return; }
     if (!reqs.length || !regalos.length) return;
     const veces = c.repetir ? grupos : (grupos >= 1 ? 1 : 0);
     const ganados = veces * (parseInt(c.regalo_cantidad, 10) || 1);
@@ -1333,7 +1383,9 @@ function bannerCombosHTML(res) {
     const c = d.combo;
     const cant = parseInt(c.regalo_cantidad, 10) || 1;
     const reqTxt = d.progreso.map(p => `<b>${p.req}</b> × ${escCombo(p.nombre)}`).join(' + ');
-    const queTxt = comboModoTodos(c)
+    const queTxt = esComboPack(c)
+      ? 'los productos juntos'
+      : comboModoTodos(c)
       ? `<b>${cant}</b> de cada uno: <b>${d.regalos.map(r => escCombo(r.nombre)).join(' + ')}</b>`
       : d.regalos.length > 1
       ? `<b>${cant}</b> a elección entre <b>${d.regalos.map(r => escCombo(r.nombre)).join(' / ')}</b>`
@@ -2580,6 +2632,7 @@ async function consultarPedidosCliente() {
               promoBloqueada: !prod.promo, // las líneas viejas sin promo no pasan a promo al editar
               combo_id: prod.combo_id || null,
               combo_unid: prod.combo_unid || 0,
+              combo_sets: prod.combo_sets ?? undefined,
               precio_base: prod.precio_base ?? null,
               _pc: prod._pc ?? null,
               _pa_prev: prod._pa_prev ?? null,
